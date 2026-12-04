@@ -162,6 +162,7 @@ Run `/setup` as a server administrator. It shows an ephemeral embed (only you se
 | `MOD_SUPPORT` | Channel for the mod support embed | — |
 | `MOD_ROLE` | The moderator role | — |
 | `MOD_DM_PUNISHMENT` | Send a DM to a member when they are banned, kicked, muted, warned, or jailed. The DM shows the server, the action, the length, and the reason. It does not show the moderator. | on |
+| `MUTED_ROLE` | Dedicated role for `/timeout`. Set it under **Mods and tickets**. | — |
 | `ON_THE_REAL` | Channel where autoreacts are off ¹ | — |
 | `MOTD_ROLE` | Member Of The Day role | — |
 | `CURATED_EMOTE` | Emote that counts toward curation ¹ | ⭐ |
@@ -255,15 +256,17 @@ In **OAuth2 → URL Generator**, select the `bot` and `applications.commands` sc
 
 - View Channels, Send Messages, Read Message History, Add Reactions, Embed Links, Attach Files
 - Manage Messages *(purge, reaction clean-up)*
-- Manage Roles *(jail, MOTD, reaction roles, permission overwrites)*
+- Manage Roles *(jail, MOTD, `/timeout`, reaction roles, permission overwrites)*
 - Manage Channels *(tickets, archives, `/channelarchive`, `/jail setup`)*
 - Manage Server *(invite logging and ❌ invite deletion)*
 - Manage Expressions and Create Expressions *(`/assets`)*
 - Send Voice Messages *(`/say` voice messages)*
-- View Audit Log
+- View Audit Log *(including `/timeout` role ownership checks)*
 - Kick Members, Ban Members, Moderate Members
 
-The bot's role must be **above** every role it gives or removes (jail, MOTD, reaction roles).
+The bot's role must be **above** every role it gives or removes (jail, MOTD, the `MUTED_ROLE`, reaction roles).
+
+For `/timeout`, select a dedicated `MUTED` role in `/setup` under **Mods and tickets**. Set its channel restrictions in Discord. Do not give it extra access. Other role or member permission overwrites can override its restrictions. The bot does not create the role or change channel permissions for `/timeout`.
 
 ---
 
@@ -275,12 +278,14 @@ All commands are slash commands. `<angle brackets>` are required, `[square brack
 
 | Command | Description |
 |---|---|
-| `/timeout [minutes]` | Mute yourself for a break (default 10, max 1440). |
+| `/timeout [minutes]` | Give yourself the configured `MUTED` role for 1–1440 minutes (default 10). This is not a Discord timeout. Someone with permission can remove the role early. |
 | `@BotName <trigger>` | Posts a trigger's response. The mention must be the first thing in the message. |
 | `@BotName <text>` | In a `MARKOV_REPLY_CHANNELS` channel, the [Markov chat](#markov-chat) replies. |
 | `@BotName remind me to <thing> in <time>` | Sets a [reminder](#reminders). |
 | `/reminders [all]` | Shows your reminders (the ones you set and the ones you will get), with a menu to delete them. `all` shows all reminders on the server (mod only). |
 | `/help` | Shows the commands you can use. |
+
+The bot checks `/timeout` timers every 30 seconds and on startup. It only removes a role if Discord's audit log confirms the assignment. If the audit history is no longer available after 45 days, an administrator must check the role manually.
 
 Trigger responses show `@everyone`, `@here` and role mentions but **do not ping** them. User mentions and the reply ping still work.
 
@@ -310,8 +315,8 @@ Trigger responses show `@everyone`, `@here` and role mentions but **do not ping*
 | `/ban <member> [reason]` | Ban Members | Bans a member. |
 | `/tempban <member> [duration] [reason]` | Ban Members | Bans for `duration` minutes (default 60), then unbans. The unban survives a restart. |
 | `/kick <member> [reason]` | Kick Members | Kicks a member. |
-| `/mute <member> [duration] [reason]` | Moderate Members | Times out a member (default 10 minutes). |
-| `/unmute <member>` | Moderate Members | Removes a timeout. |
+| `/mute <member> [duration] [reason]` | Moderate Members | Applies Discord's timeout to a member (default 10 minutes). |
+| `/unmute <member>` | Moderate Members | Removes a Discord timeout, not the `MUTED` role. |
 | `/purge [amount]` | Manage Messages | Deletes up to 100 recent messages (default 10). |
 | `/motd <member>` | mod only | Gives the Member Of The Day role for 24 hours. |
 | `/warn add <member> [reason]` | mod only | Warns a member. Arrests at `WARN_ARREST_THRESHOLD`, kicks at `WARN_KICK_THRESHOLD`. |

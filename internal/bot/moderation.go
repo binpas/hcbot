@@ -3,6 +3,7 @@ package bot
 import (
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ func (b *Bot) registerModeration() {
 
 	b.addCommand(&command{
 		name:        "timeout",
-		description: "Take a break – mute yourself for N minutes.",
+		description: "Give yourself the MUTED role for a set number of minutes.",
 		options:     []*discordgo.ApplicationCommandOption{optInt("minutes", "Duration in minutes (1–1440, default 10)", false)},
 		handler:     b.cmdSelfTimeout,
 	})
@@ -286,15 +287,57 @@ func (b *Bot) cmdSelfTimeout(c *Ctx) {
 		c.Reply(true, errEmbed("Choose a duration between 1 and 1440 minutes."))
 		return
 	}
-	until := time.Now().Add(time.Duration(minutes) * time.Minute)
-	if err := b.s.GuildMemberTimeout(c.GuildID(), c.UserID(), &until,
-		auditReason("Self-requested break")); err != nil {
-		c.logErr("self timeout", err)
-		c.Reply(true, errEmbed("I don't have permission to timeout you."))
+	role := b.role(c.GuildID(), b.cfg.ID("MUTED_ROLE"))
+	if role == nil {
+		c.Reply(true, errEmbed("The MUTED role is not set. Ask a server administrator to configure it in /setup."))
 		return
 	}
-	c.Reply(true, okEmbed(fmt.Sprintf("Enjoy your break, %s! You'll be unmuted in **%d min**.",
-		userMention(c.UserID()), minutes)))
+	if role.ID == c.GuildID() || role.Managed {
+		c.Reply(true, errEmbed("The configured MUTED role cannot be assigned. Ask a server administrator to check /setup."))
+		return
+	}
+
+	c.Defer(true)
+	c.Reply(true, b.startSelfTimeout(c, role.ID, minutes))
+}
+
+func (b *Bot) startSelfTimeout(c *Ctx, roleID string, minutes int64) *discordgo.MessageEmbed {
+	guildID, userID := c.GuildID(), c.UserID()
+	b.selfTimeoutMu.Lock()
+	defer b.selfTimeoutMu.Unlock()
+
+	member, err := b.s.GuildMember(guildID, userID)
+	if err != nil {
+		c.logErr("check member roles", err)
+		return errEmbed("I couldn't check your roles. Try again later.")
+	}
+	if slices.Contains(member.Roles, roleID) {
+		return errEmbed("You already have the MUTED role.")
+	}
+	if _, err := b.s.GuildAuditLog(guildID, "", "", selfTimeoutAuditAction, 1); err != nil {
+		c.logErr("read audit log", err)
+		return errEmbed("I couldn't read the server audit log. Ask a server administrator to check my permissions.")
+	}
+
+	runAt := time.Now().Add(time.Duration(minutes) * time.Minute)
+	id, err := b.db.ScheduleSelfTimeout(guildID, userID, roleID, runAt)
+	if err != nil {
+		c.logErr("save self-timeout timer", err)
+		return errEmbed("I couldn't save your self-timeout timer. The MUTED role was not added.")
+	}
+	// A gateway error may hide a successful grant. Do not retry it or discard its timer.
+	if err := b.s.GuildMemberRoleAdd(guildID, userID, roleID,
+		auditReason(selfTimeoutReason(id)), discordgo.WithRestRetries(0)); err != nil {
+		if selfTimeoutMemberGone(err) || isDiscordError(err, discordgo.ErrCodeMissingPermissions) ||
+			isDiscordError(err, discordgo.ErrCodeUnknownRole) {
+			if cleanupErr := b.db.DeleteAction(id); cleanupErr != nil {
+				log.Printf("self-timeout: delete timer %d: %v", id, cleanupErr)
+			}
+		}
+		log.Printf("self-timeout: timer %d: add role: %v", id, err)
+		return errEmbed("I couldn't confirm that I added the MUTED role.")
+	}
+	return okEmbed(fmt.Sprintf("Enjoy your break! I added the MUTED role for **%d min**. Someone with permission can remove it sooner.", minutes))
 }
 
 func (b *Bot) cmdBan(c *Ctx) {

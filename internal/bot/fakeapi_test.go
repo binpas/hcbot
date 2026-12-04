@@ -220,12 +220,13 @@ const (
 	tRoleMod   = "10"
 	tRoleJail  = "11"
 	tRoleMOTD  = "12"
-	tRoleKeep  = "13"                 // in JAIL_PROTECTED_ROLES
-	tRoleStrip = "14"                 // stripped on arrest
-	tRoleBot   = "15"                 // the bot's own top role
-	tRoleVIP   = "16"                 // allows View Channel on tChVIP
-	tRoleHigh  = "17"                 // above the bot's role
-	tRoleBoost = "18"                 // managed (Server Booster)
+	tRoleKeep  = "13" // in JAIL_PROTECTED_ROLES
+	tRoleStrip = "14" // stripped on arrest
+	tRoleBot   = "15" // the bot's own top role
+	tRoleVIP   = "16" // allows View Channel on tChVIP
+	tRoleHigh  = "17" // above the bot's role
+	tRoleBoost = "18" // managed (Server Booster)
+	tRoleMuted = "19"
 	tRoleGamer = "123456789012345678" // a real-length ID, for mention/ID parsing
 
 	tChGeneral  = "500"
@@ -318,6 +319,7 @@ func newTestBot(t *testing.T, opts ...func(*config.Env)) *testBot {
 			{ID: tRoleBot, Name: "Bot", Position: 10},
 			{ID: tRoleHigh, Name: "High", Position: 11},
 			{ID: tRoleBoost, Name: "Server Booster", Position: 1, Managed: true},
+			{ID: tRoleMuted, Name: "MUTED", Position: 1},
 			{ID: tRoleGamer, Name: "Gamer", Position: 1},
 		},
 		Channels: []*discordgo.Channel{

@@ -1,34 +1,474 @@
 package bot
 
 import (
+	"database/sql"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bwmarrin/discordgo"
+
 	"github.com/binpas/hcbot/internal/db"
 )
 
-func TestSelfTimeout(t *testing.T) {
-	tb := newTestBot(t)
-	tb.run(tUser, "timeout", intOpt("minutes", 0))
-	tb.expect(true, "between 1 and 1440")
-	tb.expectCall(0, "PATCH", "/guilds/100/members/.*")
+const (
+	selfTimeoutTestMember = "/guilds/" + tGuild + "/members/" + tUser
+	selfTimeoutTestRoles  = "/guilds/" + tGuild + "/members/[^/]+/roles/[^/]+"
+	selfTimeoutTestRole   = selfTimeoutTestMember + "/roles/" + tRoleMuted
+	selfTimeoutTestAudit  = "/guilds/" + tGuild + "/audit-logs"
+)
 
-	tb.run(tUser, "timeout", intOpt("minutes", 15))
-	tb.expect(true, "Enjoy your break", "15 min")
-	calls := tb.expectCall(1, "PATCH", "/guilds/100/members/"+tUser)
-	if len(calls) == 1 {
-		until, _ := calls[0].JSON()["communication_disabled_until"].(string)
-		ts, err := time.Parse(time.RFC3339, until)
-		if err != nil || time.Until(ts) < 14*time.Minute || time.Until(ts) > 16*time.Minute {
-			t.Errorf("communication_disabled_until = %q", until)
+type selfTimeoutTestTimer struct {
+	id    int64
+	runAt time.Time
+}
+
+func (tb *testBot) selfTimeoutTimers(want int) []selfTimeoutTestTimer {
+	tb.t.Helper()
+	conn, err := sql.Open("sqlite", tb.dbPath)
+	if err != nil {
+		tb.t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	rows, err := conn.Query("SELECT id, run_at FROM scheduled_actions WHERE action = ? ORDER BY id", db.ActionSelfTimeout)
+	if err != nil {
+		tb.t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var timers []selfTimeoutTestTimer
+	for rows.Next() {
+		var timer selfTimeoutTestTimer
+		var runAt string
+		if err := rows.Scan(&timer.id, &runAt); err != nil {
+			tb.t.Fatal(err)
+		}
+		timer.runAt, err = time.Parse(db.SentenceTimeFormat, runAt)
+		if err != nil {
+			tb.t.Fatal(err)
+		}
+		timers = append(timers, timer)
+	}
+	if err := rows.Err(); err != nil {
+		tb.t.Fatal(err)
+	}
+	if len(timers) != want {
+		tb.t.Fatalf("self-timeout timers = %+v, want %d", timers, want)
+	}
+	return timers
+}
+
+func (tb *testBot) makeSelfTimeoutDue(id int64) {
+	tb.t.Helper()
+	tb.sqlExec("UPDATE scheduled_actions SET run_at = datetime('now', '-1 minute') WHERE id = ?", id)
+}
+
+func (tb *testBot) expectSelfTimeoutAuditQueries(limit string, cursors ...string) {
+	tb.t.Helper()
+	for i, call := range tb.expectCall(len(cursors), http.MethodGet, selfTimeoutTestAudit) {
+		if i >= len(cursors) {
+			break
+		}
+		want := url.Values{"action_type": {"25"}, "limit": {limit}} // MEMBER_ROLE_UPDATE
+		if cursors[i] != "" {
+			want.Set("before", cursors[i])
+		}
+		if call.Query != want.Encode() {
+			tb.t.Errorf("audit query %d = %q, want %q", i, call.Query, want.Encode())
 		}
 	}
+}
 
-	tb.api.fail("PATCH", "/guilds/100/members/"+tUser)
-	tb.run(tUser, "timeout")
-	tb.expect(true, "don't have permission to timeout you")
+func TestSelfTimeout(t *testing.T) {
+	t.Setenv("MUTED_ROLE_ID", "")
+	for _, tc := range []struct {
+		name    string
+		minutes int
+	}{
+		{"explicit", 15},
+		{"default", 10},
+		{"minimum", 1},
+		{"maximum", 1440},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := newTestBot(t)
+			tb.config(map[string]string{"MUTED_ROLE": tRoleMuted})
+			tb.setMemberRoles(tUser, tRoleKeep)
+			duration := time.Duration(tc.minutes) * time.Minute
+			earliest := time.Now().Add(duration).Truncate(time.Second)
+			if tc.name == "default" {
+				tb.run(tUser, "timeout")
+			} else {
+				tb.run(tUser, "timeout", intOpt("minutes", tc.minutes))
+			}
+			latest := time.Now().Add(duration)
+			tb.expect(true, "Enjoy your break", fmt.Sprintf("%d min", tc.minutes), "can remove it sooner")
+			if replies := tb.replies(); len(replies) != 2 || replies[0].Kind != "defer" || !replies[0].Ephemeral {
+				t.Fatalf("expected an ephemeral defer and the final edit, got %+v", replies)
+			}
+			tb.expectCall(1, http.MethodGet, selfTimeoutTestMember)
+			tb.expectSelfTimeoutAuditQueries("1", "")
+			tb.expectCall(0, http.MethodPatch, "/guilds/"+tGuild+"/members/.*")
+			tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+			timer := tb.selfTimeoutTimers(1)[0]
+			if timer.runAt.Before(earliest) || timer.runAt.After(latest) {
+				t.Errorf("deadline = %s, want %s to %s", timer.runAt, earliest, latest)
+			}
+			wantReason := fmt.Sprintf("Self-requested break (timer %d)", timer.id)
+			if calls := tb.expectCall(1, http.MethodPut, selfTimeoutTestRoles); len(calls) == 1 &&
+				(calls[0].Path != selfTimeoutTestRole || calls[0].Reason != wantReason) {
+				t.Errorf("role grant = %+v, want %s with reason %q", calls[0], selfTimeoutTestRole, wantReason)
+			}
+			if tc.name != "explicit" {
+				return
+			}
+
+			tb.api.reset()
+			tb.setMemberRoles(tUser, tRoleKeep, tRoleMuted)
+			tb.run(tUser, "timeout", intOpt("minutes", 5))
+			tb.expect(true, "You already have the MUTED role.")
+			tb.expectCall(0, http.MethodPut, selfTimeoutTestRoles)
+			tb.expectCall(0, http.MethodGet, selfTimeoutTestAudit)
+			if got := tb.selfTimeoutTimers(1)[0]; got != timer {
+				t.Errorf("second request changed timer from %+v to %+v", timer, got)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		role  string
+		opts  []*discordgo.ApplicationCommandInteractionDataOption
+		setup func(*testBot)
+		want  string
+	}{
+		{name: "zero", role: tRoleMuted, opts: []*discordgo.ApplicationCommandInteractionDataOption{intOpt("minutes", 0)}, want: "between 1 and 1440"},
+		{name: "over maximum", role: tRoleMuted, opts: []*discordgo.ApplicationCommandInteractionDataOption{intOpt("minutes", 1441)}, want: "between 1 and 1440"},
+		{name: "unset role", want: "The MUTED role is not set."},
+		{name: "stale role", role: "424242", want: "The MUTED role is not set."},
+		{name: "everyone", role: tGuild, want: "The configured MUTED role cannot be assigned."},
+		{name: "managed role", role: tRoleBoost, want: "The configured MUTED role cannot be assigned."},
+		{name: "member lookup failed", role: tRoleMuted, setup: func(tb *testBot) {
+			tb.api.fail(http.MethodGet, selfTimeoutTestMember)
+		}, want: "I couldn't check your roles."},
+		{name: "existing staff mute", role: tRoleMuted, setup: func(tb *testBot) {
+			// The role was set outside this bot, so it is absent from the cache.
+			tb.api.on(http.MethodGet, selfTimeoutTestMember, http.StatusOK, fmt.Sprintf(`{"roles":[%q]}`, tRoleMuted))
+		}, want: "You already have the MUTED role."},
+		{name: "audit denied", role: tRoleMuted, setup: func(tb *testBot) {
+			tb.api.fail(http.MethodGet, selfTimeoutTestAudit)
+		}, want: "I couldn't read the server audit log."},
+		{name: "insert failed", role: tRoleMuted, setup: func(tb *testBot) {
+			tb.sqlExec(`CREATE TRIGGER reject_self_timeout BEFORE INSERT ON scheduled_actions
+				WHEN NEW.action = 'self_timeout' BEGIN SELECT RAISE(FAIL, 'test insert failure'); END`)
+		}, want: "I couldn't save your self-timeout timer. The MUTED role was not added."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := newTestBot(t)
+			if tc.role != "" {
+				tb.config(map[string]string{"MUTED_ROLE": tc.role})
+			}
+			if tc.setup != nil {
+				tc.setup(tb)
+			}
+			tb.run(tUser, "timeout", tc.opts...)
+			tb.expect(true, tc.want)
+			tb.expectCall(0, http.MethodPut, selfTimeoutTestRoles)
+			tb.expectCall(0, http.MethodPatch, "/guilds/"+tGuild+"/members/.*")
+			tb.selfTimeoutTimers(0)
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		keep   int
+	}{
+		{"role write denied", http.StatusForbidden, `{"code":50013}`, 0},
+		{"unknown guild", http.StatusNotFound, `{"code":10004}`, 0},
+		{"unknown member", http.StatusNotFound, `{"code":10007}`, 0},
+		{"unknown role", http.StatusNotFound, `{"code":10011}`, 0},
+		{"ambiguous role write", http.StatusBadGateway, `{}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := newTestBot(t)
+			tb.config(map[string]string{"MUTED_ROLE": tRoleMuted})
+			tb.api.on(http.MethodPut, selfTimeoutTestRole, tc.status, tc.body)
+			tb.run(tUser, "timeout")
+			tb.expect(true, "I couldn't confirm that I added the MUTED role.")
+			tb.expectCall(1, http.MethodPut, selfTimeoutTestRole)
+			tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+			tb.expectCall(0, http.MethodPatch, "/guilds/"+tGuild+"/members/.*")
+			if tc.keep == 0 {
+				tb.sqlExec("UPDATE scheduled_actions SET run_at = datetime('now', '-1 minute') WHERE action = ?", db.ActionSelfTimeout)
+				if due, err := tb.db.DueActions(); err != nil || len(due) != 0 {
+					t.Errorf("rejected grant left a due timer: %+v, %v", due, err)
+				}
+			}
+			tb.selfTimeoutTimers(tc.keep)
+		})
+	}
+}
+
+func TestSelfTimeoutExpiry(t *testing.T) {
+	type grant struct {
+		*selfTimeoutTestTimer
+		stamp  time.Time
+		reason string
+	}
+	snowflake := func(stamp time.Time, seq int) string {
+		return fmt.Sprint(((stamp.UnixMilli() - 1420070400000) << 22) + int64(seq))
+	}
+	entry := func(id, target, actor, change, role, reason string) string {
+		return fmt.Sprintf(`{"id":%q,"target_id":%q,"user_id":%q,"action_type":25,"reason":%q,"changes":[{"key":%q,"new_value":[{"id":%q}]}]}`,
+			id, target, actor, reason, change, role)
+	}
+	audit := func(entries ...string) string {
+		return `{"audit_log_entries":[` + strings.Join(entries, ",") + `]}`
+	}
+	firstEntry := func(g grant) string {
+		return entry(snowflake(g.stamp, 0), tUser, tBot, "$add", tRoleMuted, g.reason)
+	}
+	start := func(t *testing.T) (*testBot, grant) {
+		t.Helper()
+		tb := newTestBot(t)
+		tb.config(map[string]string{"MUTED_ROLE": tRoleMuted})
+		tb.run(tUser, "timeout", intOpt("minutes", 15))
+		calls := tb.expectCall(1, http.MethodPut, selfTimeoutTestRole)
+		if len(calls) != 1 {
+			t.FailNow()
+		}
+		timer := tb.selfTimeoutTimers(1)[0]
+		tb.setMemberRoles(tUser, tRoleKeep, tRoleMuted)
+		tb.api.reset()
+		return tb, grant{&timer, time.Now(), calls[0].Reason}
+	}
+	expectRemoval := func(tb *testBot) {
+		tb.t.Helper()
+		calls := tb.expectCall(1, http.MethodDelete, selfTimeoutTestRoles)
+		if len(calls) == 1 && (calls[0].Path != selfTimeoutTestRole || calls[0].Reason != "Self-timeout expired") {
+			tb.t.Errorf("role removal = %+v", calls[0])
+		}
+		tb.expectCall(0, http.MethodPatch, "/guilds/"+tGuild+"/members/.*")
+		tb.selfTimeoutTimers(0)
+	}
+
+	t.Run("persisted assignment", func(t *testing.T) {
+		tb, g := start(t)
+		tb.api.on(http.MethodGet, selfTimeoutTestAudit, http.StatusOK, audit(firstEntry(g)))
+		tb.runScheduledActions()
+		tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+		tb.expectCall(0, http.MethodGet, selfTimeoutTestMember)
+		if got := tb.selfTimeoutTimers(1)[0]; got != *g.selfTimeoutTestTimer {
+			t.Fatalf("timer changed before its deadline: %+v", got)
+		}
+
+		tb.config(map[string]string{"MUTED_ROLE": tRoleMOTD})
+		tb.makeSelfTimeoutDue(g.id)
+		reopened, err := db.Open(tb.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		tb.db = reopened
+		tb.runScheduledActions()
+		tb.expectCall(1, http.MethodGet, selfTimeoutTestMember)
+		tb.expectSelfTimeoutAuditQueries("100", "")
+		expectRemoval(tb)
+		tb.api.reset()
+		tb.runScheduledActions()
+		tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+		tb.expectCall(0, http.MethodGet, selfTimeoutTestMember)
+	})
+
+	t.Run("early removal", func(t *testing.T) {
+		tb, g := start(t)
+		tb.setMemberRoles(tUser, tRoleKeep)
+		tb.makeSelfTimeoutDue(g.id)
+		tb.runScheduledActions()
+		tb.expectCall(1, http.MethodGet, selfTimeoutTestMember)
+		tb.expectCall(0, http.MethodGet, selfTimeoutTestAudit)
+		tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+		tb.selfTimeoutTimers(0)
+	})
+
+	for _, tc := range []struct {
+		name, actor, key string
+	}{
+		{"new staff grant", tMod, "$add"},
+		{"new role removal", tBot, "$remove"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb, g := start(t)
+			newer := entry(snowflake(g.stamp, 1), tUser, tc.actor, tc.key, tRoleMuted, g.reason)
+			tb.api.on(http.MethodGet, selfTimeoutTestAudit, http.StatusOK, audit(newer, firstEntry(g)))
+			tb.makeSelfTimeoutDue(g.id)
+			tb.runScheduledActions()
+			tb.expectSelfTimeoutAuditQueries("100", "")
+			tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+			tb.selfTimeoutTimers(0)
+		})
+	}
+
+	t.Run("later self-timeout", func(t *testing.T) {
+		tb, old := start(t)
+		tb.setMemberRoles(tUser, tRoleKeep)
+		tb.run(tUser, "timeout")
+		timers := tb.selfTimeoutTimers(2)
+		calls := tb.expectCall(1, http.MethodPut, selfTimeoutTestRole)
+		if len(calls) != 1 || timers[0].id != old.id || timers[1].id == old.id || calls[0].Reason == old.reason {
+			t.Fatalf("second assignment did not get a distinct timer: %+v, %+v", timers, calls)
+		}
+		later := entry(snowflake(time.Now(), 1), tUser, tBot, "$add", tRoleMuted, calls[0].Reason)
+		tb.setMemberRoles(tUser, tRoleKeep, tRoleMuted)
+		tb.api.on(http.MethodGet, selfTimeoutTestAudit, http.StatusOK, audit(later, firstEntry(old)))
+		tb.makeSelfTimeoutDue(old.id)
+		tb.runScheduledActions()
+		tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+		if got := tb.selfTimeoutTimers(1)[0]; got != timers[1] {
+			t.Errorf("remaining timer = %+v, want %+v", got, timers[1])
+		}
+	})
+
+	t.Run("audit pagination", func(t *testing.T) {
+		tb, g := start(t)
+		page := make([]string, 100)
+		for i := range page {
+			id := snowflake(g.stamp, len(page)-i)
+			if i%2 == 0 {
+				page[i] = entry(id, tUser, tMod, "$add", tRoleKeep, "unrelated role")
+			} else {
+				page[i] = entry(id, tTarget, tMod, "$add", tRoleMuted, "unrelated member")
+			}
+		}
+		cursor := snowflake(g.stamp, 1)
+		first, next := audit(page...), audit(firstEntry(g))
+		fallback := tb.api.dynamic
+		requests := 0
+		tb.api.dynamic = func(call apiCall) (int, string, bool) {
+			if call.Method == http.MethodGet && call.Path == selfTimeoutTestAudit {
+				requests++
+				q, _ := url.ParseQuery(call.Query)
+				switch {
+				case requests == 1 && q.Get("before") == "":
+					return http.StatusOK, first, true
+				case requests == 2 && q.Get("before") == cursor:
+					return http.StatusOK, next, true
+				default:
+					return http.StatusBadRequest, `{}`, true
+				}
+			}
+			return fallback(call)
+		}
+		tb.makeSelfTimeoutDue(g.id)
+		tb.runScheduledActions()
+		tb.expectSelfTimeoutAuditQueries("100", "", cursor)
+		expectRemoval(tb)
+	})
+
+	for _, tc := range []struct {
+		name, method, path string
+		status, deletes    int
+	}{
+		{"audit entry not visible", http.MethodGet, selfTimeoutTestAudit, http.StatusOK, 0},
+		{"audit read failed", http.MethodGet, selfTimeoutTestAudit, http.StatusForbidden, 0},
+		{"member read failed", http.MethodGet, selfTimeoutTestMember, http.StatusForbidden, 0},
+		{"role delete failed", http.MethodDelete, selfTimeoutTestRole, http.StatusBadGateway, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb, g := start(t)
+			tb.api.on(http.MethodGet, selfTimeoutTestAudit, http.StatusOK, audit(firstEntry(g)))
+			tb.api.onBody(tc.method, tc.path, "", 1, tc.status, `{}`)
+			tb.makeSelfTimeoutDue(g.id)
+			tb.runScheduledActions()
+			tb.expectCall(tc.deletes, http.MethodDelete, selfTimeoutTestRoles)
+			if pending := tb.selfTimeoutTimers(1)[0]; pending.id != g.id {
+				t.Fatalf("pending timer = %+v, want ID %d", pending, g.id)
+			}
+			tb.api.reset()
+			tb.runScheduledActions()
+			tb.expectSelfTimeoutAuditQueries("100", "")
+			expectRemoval(tb)
+		})
+	}
+
+	t.Run("audit stops at creation time", func(t *testing.T) {
+		tb, g := start(t)
+		createdAt := g.stamp.UTC().Truncate(time.Second)
+		tb.sqlExec("UPDATE scheduled_actions SET created_at = ? WHERE id = ?", createdAt.Format(db.SentenceTimeFormat), g.id)
+		old := entry(snowflake(createdAt.Add(-time.Millisecond), 0), tUser, tBot, "$add", tRoleMuted, g.reason)
+		tb.api.on(http.MethodGet, selfTimeoutTestAudit, http.StatusOK, audit(old))
+		tb.makeSelfTimeoutDue(g.id)
+		tb.runScheduledActions()
+		tb.expectSelfTimeoutAuditQueries("100", "")
+		tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+		tb.selfTimeoutTimers(1)
+	})
+
+	for _, tc := range []struct {
+		name, createdAt string
+	}{
+		{"retention cutoff", time.Now().UTC().Add(-45 * 24 * time.Hour).Format(db.SentenceTimeFormat)},
+		{"invalid creation time", "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb, g := start(t)
+			tb.sqlExec("UPDATE scheduled_actions SET created_at = ? WHERE id = ?", tc.createdAt, g.id)
+			tb.makeSelfTimeoutDue(g.id)
+			tb.runScheduledActions()
+			tb.expectCall(0, http.MethodGet, selfTimeoutTestMember)
+			tb.expectCall(0, http.MethodGet, selfTimeoutTestAudit)
+			tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+			tb.selfTimeoutTimers(0)
+		})
+	}
+
+	t.Run("member rejoined", func(t *testing.T) {
+		tb, g := start(t)
+		createdAt := g.stamp.UTC().Truncate(time.Second)
+		tb.sqlExec("UPDATE scheduled_actions SET created_at = ? WHERE id = ?", createdAt.Format(db.SentenceTimeFormat), g.id)
+		tb.api.on(http.MethodGet, selfTimeoutTestMember, http.StatusOK, fmt.Sprintf(`{"roles":[%q,%q],"joined_at":%q}`,
+			tRoleKeep, tRoleMuted, createdAt.Add(time.Second).Format(time.RFC3339)))
+		tb.makeSelfTimeoutDue(g.id)
+		tb.runScheduledActions()
+		tb.expectCall(1, http.MethodGet, selfTimeoutTestMember)
+		tb.expectCall(0, http.MethodGet, selfTimeoutTestAudit)
+		tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+		tb.selfTimeoutTimers(0)
+	})
+
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"unknown member", `{"code":10007}`, http.StatusNotFound},
+		{"unknown guild", `{"code":10004}`, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb, g := start(t)
+			tb.api.on(http.MethodGet, selfTimeoutTestMember, tc.status, tc.body)
+			tb.makeSelfTimeoutDue(g.id)
+			tb.runScheduledActions()
+			tb.expectCall(1, http.MethodGet, selfTimeoutTestMember)
+			tb.expectCall(0, http.MethodGet, selfTimeoutTestAudit)
+			tb.expectCall(0, http.MethodDelete, selfTimeoutTestRoles)
+			tb.selfTimeoutTimers(0)
+		})
+	}
+
+	for _, code := range []int{10004, 10007, 10011} {
+		t.Run(fmt.Sprintf("role delete returns %d", code), func(t *testing.T) {
+			tb, g := start(t)
+			tb.api.on(http.MethodGet, selfTimeoutTestAudit, http.StatusOK, audit(firstEntry(g)))
+			tb.api.on(http.MethodDelete, selfTimeoutTestRole, http.StatusNotFound, fmt.Sprintf(`{"code":%d}`, code))
+			tb.makeSelfTimeoutDue(g.id)
+			tb.runScheduledActions()
+			expectRemoval(tb)
+		})
+	}
 }
 
 func TestBanKick(t *testing.T) {
@@ -263,7 +703,7 @@ func TestServerinfo(t *testing.T) {
 func TestHelp(t *testing.T) {
 	tb := newTestBot(t)
 	tb.run(tUser, "help")
-	r := tb.expect(true, "Command Reference", "/timeout")
+	r := tb.expect(true, "Command Reference", "/timeout", "Give yourself the MUTED role")
 	if strings.Contains(r.text(), "/ban") {
 		t.Error("non-mod sees mod commands")
 	}

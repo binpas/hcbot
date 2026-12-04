@@ -89,6 +89,8 @@ type Bot struct {
 
 	ttsPollEvery time.Duration // ttsPoll (short in tests)
 
+	selfTimeoutMu sync.Mutex // serializes self-timeout role checks and writes
+
 	loopsOnce sync.Once
 	tourBusy  sync.Map // tour IDs that /tour post is posting now
 	stop      chan struct{}

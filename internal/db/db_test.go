@@ -96,6 +96,29 @@ func TestScheduledActions(t *testing.T) {
 	if due, _ := d.DueActions(); len(due) != 0 {
 		t.Fatalf("after delete: %+v", due)
 	}
+
+	first, err := d.ScheduleSelfTimeout("1", "2", "99", now.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.ScheduleSelfTimeout("1", "2", "99", now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatalf("both assignments have timer ID %d", first)
+	}
+	due, err = d.DueActions()
+	if err != nil || len(due) != 1 {
+		t.Fatalf("DueActions for self-timeout = %+v, %v", due, err)
+	}
+	a := due[0]
+	if a.ID != first || a.GuildID != "1" || a.UserID != "2" || a.RoleID != "99" || a.Username != "" || a.Action != ActionSelfTimeout {
+		t.Errorf("self-timeout timer = %+v", a)
+	}
+	if createdAt, err := time.Parse(SentenceTimeFormat, a.CreatedAt); err != nil || createdAt.Before(now.Truncate(time.Second)) {
+		t.Errorf("self-timeout creation time = %q, %v", a.CreatedAt, err)
+	}
 }
 
 func TestSentences(t *testing.T) {
