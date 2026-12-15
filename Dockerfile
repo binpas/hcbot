@@ -22,8 +22,8 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 # Stage 2: get the /download tools (yt-dlp and deno). The checksums
 # make sure that each file is the expected one.
 FROM debian:trixie-slim AS tools
-ARG YTDLP_VERSION=2026.12.06
-ARG YTDLP_SHA256=a8ecb0d968723bfadfe7df1f68153ac9e95f61beec5382b0f5059081b66969f3
+ARG YTDLP_VERSION=2026.12.12
+ARG YTDLP_SHA256=37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367
 ARG DENO_VERSION=v2.9.8
 ARG DENO_SHA256=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609
 RUN apt-get update \
