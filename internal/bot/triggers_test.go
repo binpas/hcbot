@@ -5,7 +5,19 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/binpas/hcbot/internal/db"
 )
+
+func TestTriggerBlocked(t *testing.T) {
+	tb := newTestBot(t)
+	for name, blocked := range map[string]bool{"rules": false, "+": false, "c'est": false,
+		"two words": true, " rules": true, "": true, "trigger": true, "remind": true} {
+		if got := tb.triggerBlocked(name) != ""; got != blocked {
+			t.Errorf("%q blocked = %v, want %v", name, got, blocked)
+		}
+	}
+}
 
 func TestParseTriggerValue(t *testing.T) {
 	cases := []struct {
@@ -204,7 +216,7 @@ func TestTriggerExportAndBatchImport(t *testing.T) {
 	tb.expect(true, "Exported **2** trigger(s) with **3** total response(s)")
 	calls := tb.api.find("POST", "/interactions/.*/callback")
 	file := calls[len(calls)-1].Files["triggers-export.json"]
-	var exported []triggerExport
+	var exported []db.Trigger
 	if err := json.Unmarshal(file, &exported); err != nil || len(exported) != 2 || exported[0].Name != "a" {
 		t.Fatalf("export = %s, %v", file, err)
 	}

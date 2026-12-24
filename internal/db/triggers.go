@@ -50,6 +50,71 @@ func (d *DB) TriggerNames() ([]TriggerCount, error) {
 	return out, rows.Err()
 }
 
+// Trigger is a trigger and all its responses. Its JSON form is the format of
+// the export file.
+type Trigger struct {
+	Name   string   `json:"name"`
+	Values []string `json:"values"`
+}
+
+// Triggers returns every trigger with its responses, alphabetically.
+func (d *DB) Triggers() ([]Trigger, error) {
+	rows, err := d.sql.Query(`SELECT name, value FROM trigger_values ORDER BY name, value`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Trigger
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return nil, err
+		}
+		if len(out) == 0 || out[len(out)-1].Name != name {
+			out = append(out, Trigger{Name: name})
+		}
+		t := &out[len(out)-1]
+		t.Values = append(t.Values, value)
+	}
+	return out, rows.Err()
+}
+
+// AddTriggers adds all the responses, or none if one fails. A duplicate is
+// ignored. It returns the number of new responses.
+func (d *DB) AddTriggers(list []Trigger) (int, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	added := 0
+	for _, t := range list {
+		for _, v := range t.Values {
+			res, err := tx.Exec(`INSERT OR IGNORE INTO trigger_values (name, value) VALUES (?, ?)`, strings.ToLower(t.Name), v)
+			if err != nil {
+				return 0, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return 0, err
+			}
+			added += int(n)
+		}
+	}
+	return added, tx.Commit()
+}
+
+// EditTriggerValue changes the text of one response. It reports false when
+// the old response is gone, or when the trigger already has the new one.
+func (d *DB) EditTriggerValue(name, old, value string) (bool, error) {
+	res, err := d.sql.Exec(`UPDATE OR IGNORE trigger_values SET value=? WHERE name=? AND value=?`, value, strings.ToLower(name), old)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // AddTriggerValue adds a response (a duplicate is ignored) and returns the new total.
 func (d *DB) AddTriggerValue(name, value string) (int, error) {
 	if _, err := d.sql.Exec(`INSERT OR IGNORE INTO trigger_values (name, value) VALUES (?, ?)`,

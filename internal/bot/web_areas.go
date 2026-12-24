@@ -29,9 +29,9 @@ import (
 )
 
 // The other areas of the web interface: Settings, Speech, Markov and
-// Persona (Tickets is in web_tickets.go). Everything that posts checks the same limits as the slash
-// commands, and writes the mod log: the Discord post does not show which
-// mod made it.
+// Persona (Tickets is in web_tickets.go, and Triggers in web_triggers.go).
+// Everything that posts checks the same limits as the slash commands, and
+// writes the mod log: the Discord post does not show which mod made it.
 
 const (
 	webMaxVoice      = 21 << 20 // a voice of 20 MB, and the form around it
@@ -92,10 +92,11 @@ func (b *Bot) registerWebAreas(route func(string, webLevel, func(http.ResponseWr
 	route("POST /api/chat/{chain}/send", webMod, b.webChatSend)
 
 	b.registerWebTickets(route)
+	b.registerWebTriggers(route)
 }
 
-// webFeatures tells the page which areas work, with the reason when one is
-// off.
+// webFeatures tells the page which areas (or views of an area) are off, with
+// the reason.
 func (b *Bot) webFeatures() map[string]string {
 	off := map[string]string{}
 	if b.comics == nil {
@@ -109,6 +110,9 @@ func (b *Bot) webFeatures() map[string]string {
 	}
 	if why := b.webChainOff("persona"); why != "" {
 		off["persona"] = why
+	}
+	if !b.env.MessageContent {
+		off["autoreacts"] = webAutoreactsOff
 	}
 	return off
 }

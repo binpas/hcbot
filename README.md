@@ -838,7 +838,7 @@ How the art is drawn, so that it looks right:
 
 ## Web interface
 
-A control panel behind an HTTPS proxy, on your local network or through a [Cloudflare Tunnel](#open-the-page-to-the-internet): comic art and characters, speech clips and voices, Markov and persona replies, ticket transcripts, and the settings. It needs `WEB_ADDR`, `WEB_URL`, `DISCORD_CLIENT_SECRET`, and `GUILD_ID`. If one is missing, the bot logs "Web interface is off" and continues to work.
+A control panel behind an HTTPS proxy, on your local network or through a [Cloudflare Tunnel](#open-the-page-to-the-internet): comic art and characters, speech clips and voices, Markov and persona replies, triggers and autoreacts, ticket transcripts, and the settings. It needs `WEB_ADDR`, `WEB_URL`, `DISCORD_CLIENT_SECRET`, and `GUILD_ID`. If one is missing, the bot logs "Web interface is off" and continues to work.
 
 The page has a side menu of areas. Each view and each open item has its own link, so a reload keeps your place. Details and add forms open in a side panel next to the list. An area that is off says why.
 
@@ -865,6 +865,15 @@ A member sees only the channels in `TTS_CHANNELS` where they can post. An empty 
 **Markov and Persona**
 
 Type a message and generate candidates, with their scores when the worker answers. Persona also shows the question that the ranker got. Send one candidate to a channel in `MARKOV_REPLY_CHANNELS` or `PERSONA_REPLY_CHANNELS`, if you can post there. Only generated text can be sent: the bot keeps each candidate for 15 minutes, for the member who made it, and sends it once. The post looks like a normal reply. The mod log shows who sent it.
+
+**Triggers**
+
+| View | What it does |
+|---|---|
+| **Triggers** | All triggers with their responses. Search the names and the responses. In the panel: add, change, and remove responses, and delete the trigger. The page marks a trigger that never fires: its name has a space, or a command has the same name. The page refuses such a name for a new trigger. **Export** and **Import** use the same JSON file as `/trigger export` and `/trigger batchimport`. An import shows what it will add before you confirm. |
+| **Autoreacts** | Add an autoreact, change its emote, or remove it. The emote must be a standard emoji or an emote of the server. This view is off without `ENABLE_MESSAGE_CONTENT_FEATURES`. |
+
+All mods can make all of these changes, the same as with `/trigger` and `/autoreact`. There is no trash for them: the mod log keeps the first 1000 characters of a removed text. Changes with the slash commands do not go in the mod log.
 
 **Tickets**
 

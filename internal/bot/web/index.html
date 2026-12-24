@@ -177,6 +177,12 @@
   .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .875rem; }
   .pre { white-space: pre-wrap; }
   .narrow-form { display: grid; gap: 16px; max-width: 720px; }
+  .emote { width: 28px; height: 28px; overflow: hidden; object-fit: contain; font-size: 22px; line-height: 28px; text-align: center; flex: none; }
+  .emotes { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: 4px; max-height: 280px; overflow-y: auto; padding: 4px; border: 1px solid var(--md-sys-color-outline-variant); border-radius: 8px; }
+  .emotes button { display: grid; place-items: center; min-height: 44px; padding: 0; border: 0; border-radius: 8px; background: none; cursor: pointer; }
+  .emotes button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--md-sys-color-primary); }
+  .emotes button:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: -2px; }
+  @media (hover: hover) { .emotes button:hover { background: var(--md-sys-color-surface-container-high); } }
   .settings-section { margin-top: 16px; }
   .tmsg { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--md-sys-color-outline-variant); min-width: 0; overflow-wrap: anywhere; }
   .tmsg .who { font-weight: 600; }
@@ -276,6 +282,7 @@
       <a id="nav-speech" href="#/speech/send"><span>Speech</span></a>
       <a id="nav-markov" href="#/markov/markov"><span>Markov</span></a>
       <a id="nav-persona" href="#/persona/persona"><span>Persona</span></a>
+      <a id="nav-triggers" href="#/triggers/triggers"><span>Triggers</span></a>
       <a id="nav-tickets" href="#/tickets/tickets"><span>Tickets</span></a>
       <a id="nav-settings" href="#/settings/settings"><span>Settings</span></a>
     </nav>
@@ -389,6 +396,26 @@
 
       <div id="markov" class="view" role="region" aria-labelledby="area-title" hidden></div>
       <div id="persona" class="view" role="region" aria-labelledby="area-title" hidden></div>
+
+      <div id="triggers" class="view" role="tabpanel" aria-labelledby="tab-triggers" hidden>
+        <div class="toolbar">
+          <md-filled-button href="#/triggers/triggers/+">Add trigger</md-filled-button>
+          <md-outlined-text-field id="trigger-filter" label="Search the names and responses" type="search"></md-outlined-text-field>
+          <md-outlined-button id="trigger-export">Export</md-outlined-button>
+          <md-outlined-button id="trigger-import">Import</md-outlined-button>
+        </div>
+        <p class="hint md-typescale-body-small">A trigger answers when a member mentions the bot and then types its name, for example @HEALTH Bot rules. All mods can change triggers. Each change goes in the mod log.</p>
+        <div id="trigger-list" class="rows"></div>
+      </div>
+
+      <div id="autoreacts" class="view" role="tabpanel" aria-labelledby="tab-autoreacts" hidden>
+        <div class="toolbar">
+          <md-filled-button href="#/triggers/autoreacts/+">Add autoreact</md-filled-button>
+          <md-outlined-text-field id="autoreact-filter" label="Search the phrases" type="search"></md-outlined-text-field>
+        </div>
+        <p class="hint md-typescale-body-small">The bot reacts with the emote when a message contains the phrase. It ignores spaces and capital letters, so it also finds a phrase inside a longer word.</p>
+        <div id="autoreact-list" class="rows"></div>
+      </div>
 
       <div id="tickets" class="view" role="region" aria-labelledby="area-title" hidden>
         <div class="toolbar">

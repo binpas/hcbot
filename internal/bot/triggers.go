@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+
+	"github.com/binpas/hcbot/internal/db"
 )
 
 // normalise lowercases text and removes all whitespace.
@@ -109,6 +111,18 @@ func reactionEmoji(emote string) string {
 		return m[1] + ":" + m[2]
 	}
 	return emote
+}
+
+// triggerBlocked tells why a trigger with this name (lowercase) can never
+// fire, or "" when it can (see fireTrigger).
+func (b *Bot) triggerBlocked(name string) string {
+	switch words := strings.Fields(name); {
+	case len(words) != 1 || words[0] != name:
+		return "The bot reads only one word after the mention, so a name with a space never fires."
+	case name == "remind" || slices.Contains(b.order, name): // "@Bot remind" is in remindMention
+		return "A command of the bot has this name, so the trigger never fires."
+	}
+	return ""
 }
 
 func (b *Bot) registerTriggers() {
@@ -425,74 +439,62 @@ func (b *Bot) finishTriggerImport(c *Ctx, name string, values, unknown []string,
 	}
 }
 
-// triggerExport is one entry of the export file.
-type triggerExport struct {
-	Name   string   `json:"name"`
-	Values []string `json:"values"`
-}
+const triggerExportName = "triggers-export.json"
 
-func (b *Bot) cmdTriggerExport(c *Ctx) {
-	names, err := b.db.TriggerNames()
-	if err != nil {
-		c.dbFailed("list triggers", err)
-		return
-	}
-	if len(names) == 0 {
-		c.Reply(true, errEmbed("No triggers are defined yet."))
-		return
-	}
-	data := make([]triggerExport, 0, len(names))
-	total := 0
-	for _, t := range names {
-		values, err := b.db.TriggerValues(t.Name)
-		if err != nil {
-			c.dbFailed("read trigger", err)
-			return
-		}
-		data = append(data, triggerExport{t.Name, values})
-		total += len(values)
-	}
+// triggerExport makes the export file of the triggers.
+func triggerExport(list []db.Trigger) (*bytes.Buffer, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(data); err != nil {
+	return &buf, enc.Encode(list)
+}
+
+func countResponses(list []db.Trigger) int {
+	n := 0
+	for _, t := range list {
+		n += len(t.Values)
+	}
+	return n
+}
+
+func (b *Bot) cmdTriggerExport(c *Ctx) {
+	list, err := b.db.Triggers()
+	if err != nil {
+		c.dbFailed("list triggers", err)
+		return
+	}
+	if len(list) == 0 {
+		c.Reply(true, errEmbed("No triggers are defined yet."))
+		return
+	}
+	buf, err := triggerExport(list)
+	if err != nil {
 		c.logErr("encode export", err)
 		return
 	}
-	_ = c.ReplyFiles(true, okEmbed(fmt.Sprintf("Exported **%d** trigger(s) with **%d** total response(s).", len(data), total)),
-		&discordgo.File{Name: "triggers-export.json", ContentType: "application/json", Reader: &buf})
+	_ = c.ReplyFiles(true, okEmbed(fmt.Sprintf("Exported **%d** trigger(s) with **%d** total response(s).", len(list), countResponses(list))),
+		&discordgo.File{Name: triggerExportName, ContentType: "application/json", Reader: buf})
 }
 
 // batchImport is the data behind the batch import Confirm button.
 type batchImport struct {
-	Entries    []triggerExport `json:"entries"`
-	Duplicates int             `json:"duplicates"`
+	Entries    []db.Trigger `json:"entries"`
+	Duplicates int          `json:"duplicates"`
 }
 
-func (b *Bot) cmdTriggerBatchImport(c *Ctx) {
-	limitMB := max(b.cfg.Int("TRIGGER_IMPORT_MAX_MB"), 1)
-	raw, ok := b.readAttachment(c, c.Attachment("file"), int64(limitMB)<<20,
-		fmt.Sprintf("That file is larger than **%d MB** (`TRIGGER_IMPORT_MAX_MB` in `/setup`).", limitMB))
-	if !ok {
-		return
-	}
-	raw = bytes.ToValidUTF8(raw, []byte("\ufffd"))
-
+// planTriggerImport reads an export file and finds what is new in it. A
+// problem is the text for the user when there is nothing to import.
+func (b *Bot) planTriggerImport(raw []byte) (job batchImport, malformed int, problem string, err error) {
 	var data any
-	if err := json.Unmarshal(raw, &data); err != nil {
-		c.Reply(true, errEmbed("That file isn't valid JSON: "+err.Error()))
-		return
+	if err := json.Unmarshal(bytes.ToValidUTF8(raw, []byte("\ufffd")), &data); err != nil {
+		return job, 0, "That file isn't valid JSON: " + err.Error(), nil
 	}
 	items, ok := data.([]any)
 	if !ok {
-		c.Reply(true, errEmbed("Expected a JSON list of `{\"name\": ..., \"values\": [...]}` entries — "+
-			"the format `/trigger export` produces."))
-		return
+		return job, 0, "Expected a JSON list of `{\"name\": ..., \"values\": [...]}` entries — " +
+			"the format `/trigger export` produces.", nil
 	}
-
-	var job batchImport
-	malformed := 0
 	for _, item := range items {
 		name, values, ok := validTriggerEntry(item)
 		if !ok {
@@ -501,8 +503,7 @@ func (b *Bot) cmdTriggerBatchImport(c *Ctx) {
 		}
 		stored, err := b.db.TriggerValues(name)
 		if err != nil {
-			c.dbFailed("read trigger", err)
-			return
+			return job, 0, "", err
 		}
 		seen := map[string]bool{}
 		var fresh []string
@@ -515,23 +516,35 @@ func (b *Bot) cmdTriggerBatchImport(c *Ctx) {
 			fresh = append(fresh, v)
 		}
 		if len(fresh) > 0 {
-			job.Entries = append(job.Entries, triggerExport{name, fresh})
+			job.Entries = append(job.Entries, db.Trigger{Name: name, Values: fresh})
 		}
 	}
 	if len(job.Entries) == 0 {
-		reason := "No valid trigger entries found in that file."
+		problem = "No valid trigger entries found in that file."
 		if job.Duplicates > 0 {
-			reason = "Every response in that file already exists — nothing new to import."
+			problem = "Every response in that file already exists — nothing new to import."
 		}
-		c.Reply(true, errEmbed(reason))
+	}
+	return job, malformed, problem, nil
+}
+
+func (b *Bot) cmdTriggerBatchImport(c *Ctx) {
+	limitMB := max(b.cfg.Int("TRIGGER_IMPORT_MAX_MB"), 1)
+	raw, ok := b.readAttachment(c, c.Attachment("file"), int64(limitMB)<<20,
+		fmt.Sprintf("That file is larger than **%d MB** (`TRIGGER_IMPORT_MAX_MB` in `/setup`).", limitMB))
+	if !ok {
 		return
 	}
-
-	totalNew := 0
-	for _, e := range job.Entries {
-		totalNew += len(e.Values)
+	job, malformed, problem, err := b.planTriggerImport(raw)
+	if err != nil {
+		c.dbFailed("read trigger", err)
+		return
 	}
-	summary := fmt.Sprintf("Found **%d** new response(s) across **%d** trigger(s) in this file.", totalNew, len(job.Entries))
+	if problem != "" {
+		c.Reply(true, errEmbed(problem))
+		return
+	}
+	summary := fmt.Sprintf("Found **%d** new response(s) across **%d** trigger(s) in this file.", countResponses(job.Entries), len(job.Entries))
 	if job.Duplicates > 0 {
 		summary += fmt.Sprintf("\n**%d** response(s) already exist and will be skipped.", job.Duplicates)
 	}
@@ -615,18 +628,12 @@ func (b *Bot) onTriggerBatchConfirm(c *Ctx, extra []string) {
 	if !b.takePending(c, "trigbatch", extra[0], &job) {
 		return
 	}
-	triggers, values := 0, 0
-	for _, e := range job.Entries {
-		for _, v := range e.Values {
-			if _, err := b.db.AddTriggerValue(e.Name, v); err != nil {
-				c.logErr("add trigger value", err)
-				continue
-			}
-			values++
-		}
-		triggers++
+	values, err := b.db.AddTriggers(job.Entries)
+	if err != nil {
+		c.dbFailed("import triggers", err)
+		return
 	}
-	msg := fmt.Sprintf("Imported **%d** new response(s) across **%d** trigger(s).", values, triggers)
+	msg := fmt.Sprintf("Imported **%d** new response(s) across **%d** trigger(s).", values, len(job.Entries))
 	if job.Duplicates > 0 {
 		msg += fmt.Sprintf(" Skipped **%d** already-existing response(s).", job.Duplicates)
 	}

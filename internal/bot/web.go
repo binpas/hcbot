@@ -47,7 +47,7 @@ const (
 	webSessionLife  = 12 * time.Hour
 	webRecheck      = 5 * time.Minute // how old a mod check can be
 	webNameLife     = time.Hour
-	webMaxUpload    = 9 << 20 // a file of 8 MB, and the form around it
+	webMaxArtMB     = 8
 	webMaxJSON      = 64 << 10
 	webSessionName  = "__Host-hcbot_session"
 	webStateName    = "__Host-hcbot_state"
@@ -759,18 +759,19 @@ func (b *Bot) webChangeFailed(w http.ResponseWriter, what string, err error) {
 
 // webAudit records a change in the log and the mod log.
 func (b *Bot) webAudit(s *webSession, what string) {
-	log.Printf("web: %s (%s): %s", s.name, s.userID, what)
+	log.Printf("web: %s (%s): %s", s.name, s.userID, strings.ReplaceAll(what, "\n", " ")) // one line for each change
 	b.modLog(makeEmbed("🌐 Web interface", fmt.Sprintf("**%s** (<@%s>): %s", escapeMarkdown(s.name), s.userID, what), colourBlurple))
 }
 
-// webFile reads the uploaded file of a form.
-func webFile(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, webMaxUpload)
+// webFile reads the uploaded file of a form. The limit has 1 MB more, for
+// the form around the file.
+func webFile(w http.ResponseWriter, r *http.Request, maxMB int) ([]byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, int64(maxMB+1)<<20)
 	f, _, err := r.FormFile("file")
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
-			webFail(w, http.StatusRequestEntityTooLarge, "The file is larger than 8 MB.")
+			webFail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("The file is larger than %d MB.", maxMB))
 		} else {
 			webFail(w, http.StatusBadRequest, "Select a file.")
 		}
@@ -799,7 +800,7 @@ func webReplace(w http.ResponseWriter, r *http.Request, s *webSession) (replace,
 func webArtName(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 func (b *Bot) webAddBackground(w http.ResponseWriter, r *http.Request, s *webSession) {
-	data, ok := webFile(w, r)
+	data, ok := webFile(w, r, webMaxArtMB)
 	if !ok {
 		return
 	}
@@ -883,7 +884,7 @@ func webReadJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func (b *Bot) webAddCharacter(w http.ResponseWriter, r *http.Request, s *webSession) {
-	data, ok := webFile(w, r)
+	data, ok := webFile(w, r, webMaxArtMB)
 	if !ok {
 		return
 	}
@@ -917,7 +918,7 @@ func (b *Bot) webRemoveCharacter(w http.ResponseWriter, r *http.Request, s *webS
 }
 
 func (b *Bot) webAddPose(w http.ResponseWriter, r *http.Request, s *webSession) {
-	data, ok := webFile(w, r)
+	data, ok := webFile(w, r, webMaxArtMB)
 	if !ok {
 		return
 	}

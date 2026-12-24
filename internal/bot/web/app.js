@@ -7,6 +7,7 @@ const AREAS = {
   speech: {title: "Speech", views: [["send", "Send"], ["clips", "Clips"], ["voices", "Voices"]]},
   markov: {title: "Markov", views: [["markov", "Generate"]]},
   persona: {title: "Persona", views: [["persona", "Generate"]]},
+  triggers: {title: "Triggers", views: [["triggers", "Triggers"], ["autoreacts", "Autoreacts"]]},
   tickets: {title: "Tickets", views: [["tickets", "Tickets"]]},
   settings: {title: "Settings", views: [["settings", "Settings"]]},
 };
@@ -147,12 +148,14 @@ function form(file, fields = {}) {
 
 // confirmDanger asks before a destructive action. run returns a true value
 // when it worked. If it fails, the dialog stays open with the message.
-function confirmDanger(title, text, label, run) {
+function confirmDanger(title, text, label, run) { confirmAction(title, text, label, run, "danger"); }
+
+function confirmAction(title, text, label, run, style) {
   $("dialog-title").textContent = title;
   $("dialog-body").replaceChildren(el("p", {class: "md-typescale-body-medium"}, text));
   clearMessages();
   const cancel = el("md-text-button", {onclick: () => $("dialog").close()}, "Cancel");
-  const go = el("md-filled-button", {class: "danger", onclick: async () => {
+  const go = el("md-filled-button", {class: style || "", onclick: async () => {
     cancel.disabled = go.disabled = true; // no second click while it runs
     const ok = await run();
     cancel.disabled = go.disabled = false;
@@ -208,7 +211,7 @@ function route() {
   // confirmation stays until the confirmation closes.
   if (changed && !keepMessage) { $("panel-msg").textContent = ""; $("panel-msg").className = "msg"; }
   keepMessage = false;
-  const newArea = next.area !== here.area;
+  const newArea = next.area !== here.area, newView = next.view !== here.view;
   here = next;
   closeMenu();
   if (newArea) {
@@ -225,10 +228,12 @@ function route() {
   const label = AREAS[here.area].views[tab][1];
   const pageTitle = AREAS[here.area].views.length > 1 ? label : AREAS[here.area].title;
   document.title = (here.item && here.item !== "+" && here.view !== "preview" ? here.item.split("/").pop() + " · " : "") + pageTitle + " · HEALTH Bot";
-  const why = me.off && me.off[here.area];
+  // A whole area can be off, or only one of its views.
+  const areaOff = me.off && me.off[here.area];
+  const why = areaOff || (me.off && me.off[here.view]);
   $("off").hidden = !why;
   $("off-text").textContent = why || "";
-  $("tabs").hidden = !!why || AREAS[here.area].views.length < 2;
+  $("tabs").hidden = !!areaOff || AREAS[here.area].views.length < 2;
   for (const v of VIEWS) $(v).hidden = !!why || v !== here.view;
   if (why) { $("panel").hidden = true; syncCovered(); return; }
   if (here.view === "overview" || here.view === "members") loadMembers();
@@ -236,6 +241,9 @@ function route() {
   if (here.view === "clips") loadClipDays();
   if (here.view === "settings") loadSettings();
   if (here.view === "tickets" && !tickets.list) loadTickets();
+  // Mods also change these in Discord, so read them again for each visit.
+  if (here.view === "triggers" && (newView || !triggers)) loadTriggers();
+  if (here.view === "autoreacts" && (newView || !autoreacts)) loadAutoreacts();
   renderView();
   if (here.view === "preview" && here.item) presetPreview(here.item);
   renderPanel();
@@ -284,6 +292,8 @@ function renderView() {
   if (here.view === "markov" || here.view === "persona") renderChat(here.view);
   if (here.view === "settings") renderSettings();
   if (here.view === "tickets") renderTickets();
+  if (here.view === "triggers") renderTriggers();
+  if (here.view === "autoreacts") renderAutoreacts();
 }
 
 let previewArt = null;
@@ -518,6 +528,18 @@ function renderPanel() {
     if (!settings) { $("panel").hidden = true; return; } // it opens when they load
     const k = settings.sections.flatMap(sec => sec.settings).find(x => x.key === item);
     if (k) { show(k.key, settingBody(k)); return; }
+  }
+  if (view === "triggers") {
+    if (item === "+") { show("Add a trigger", addTriggerBody()); return; }
+    if (!triggers) { $("panel").hidden = true; return; } // it opens when they load
+    const t = triggers.find(x => itemOf(x.name) === item);
+    if (t) { show(t.name, triggerBody(t)); return; }
+  }
+  if (view === "autoreacts") {
+    if (!autoreacts) { $("panel").hidden = true; return; } // it opens when they load
+    if (item === "+") { show("Add an autoreact", autoreactBody(null)); return; }
+    const a = autoreacts.list.find(x => itemOf(x.phrase) === item);
+    if (a) { show(a.phrase, autoreactBody(a)); return; }
   }
   if (view === "voices") {
     if (!speech) { $("panel").hidden = true; return; } // it opens when they load
@@ -1110,6 +1132,226 @@ function ticketBody(d) {
   return body;
 }
 
+// ---- Triggers and autoreacts. ----
+
+let triggers = null, autoreacts = null;
+// The text that is not saved yet: a new response by trigger, and the
+// response that is open for a change. A new draw of the panel must keep it.
+const responseDraft = {};
+let responseEdit = null;
+
+// itemOf is the name in the address. "+" alone is the add form.
+const itemOf = name => name === "+" ? "+ " : name;
+
+const TRIGGER_TEXT = "At most 2000 characters. A link to a picture shows the picture in Discord.";
+const NO_TRASH = "There is no trash folder for this. The mod log keeps the first 1000 characters.";
+const short = text => text.length > 200 ? text.slice(0, 200) + "…" : text;
+
+async function loadTriggers() {
+  const data = await api("GET", "/api/triggers").catch(e => { toast(e.message, true); return null; });
+  if (data) setTriggers(data);
+}
+
+// setTriggers shows the new list. The add form stays as it is: it can have text.
+function setTriggers(data) {
+  triggers = data.triggers;
+  if (here.view === "triggers") keepFocus(() => { renderTriggers(); if (here.item !== "+") renderPanel(); });
+}
+
+// changeTrigger sends a change, and shows the triggers from the answer.
+async function changeTrigger(what, body, done, button) {
+  const data = await act(() => api("POST", "/api/triggers/" + what, body), done, button);
+  if (data) setTriggers(data);
+  return data;
+}
+
+function renderTriggers() {
+  const host = $("trigger-list");
+  const hint = text => el("p", {class: "hint md-typescale-body-medium"}, text);
+  $("trigger-export").disabled = !triggers || !triggers.length;
+  if (!triggers) { host.replaceChildren(hint("Loading the triggers…")); return; }
+  if (!triggers.length) { host.replaceChildren(hint("There are no triggers yet. Add one, or import a file from /trigger export.")); return; }
+  const q = $("trigger-filter").value.trim().toLowerCase();
+  const rows = [];
+  for (const t of triggers) {
+    // With a search, the row shows the response that matches.
+    const hit = t.values.find(v => v.toLowerCase().includes(q));
+    if (hit === undefined && !t.name.includes(q)) continue;
+    const props = {class: "rowitem", href: "#/triggers/triggers/" + enc(itemOf(t.name)), "data-key": "open:triggers:" + itemOf(t.name)};
+    if (here.item === itemOf(t.name)) props["aria-current"] = "true";
+    const head = el("div", {class: "rowhead"}, el("span", {class: "grow md-typescale-label-large mono"}, t.name));
+    if (t.blocked) head.append(el("span", {class: "tag limit"}, "never fires"));
+    head.append(el("span", {class: "hint md-typescale-body-small"}, plural(t.values.length, "response", "responses")));
+    rows.push(el("a", props, head, el("div", {class: "hint md-typescale-body-small"}, short(hit === undefined ? t.values[0] : hit))));
+  }
+  host.replaceChildren(...(rows.length ? rows : [hint("No trigger matches this search.")]));
+}
+
+function responseField(label, value) {
+  return el("md-outlined-text-field", {label, type: "textarea", rows: 3, class: "wide", value, supportingText: TRIGGER_TEXT});
+}
+
+function addTriggerBody() {
+  const name = el("md-outlined-text-field", {label: "Name", class: "wide", maxLength: 100, supportingText: "One word, with no spaces. Capital letters make no difference."});
+  const text = responseField("Response", "");
+  const add = el("md-filled-button", {onclick: async () => {
+    const value = name.value.trim().toLowerCase();
+    if (!value) { toast("Type the name of the trigger.", true); return; }
+    const old = (triggers || []).some(t => t.name === value);
+    if (await changeTrigger("add", {name: value, value: text.value}, old ? "This trigger was already there, so the bot added the response to it." : "Added.", add)) {
+      keepMessage = true;
+      go("triggers", itemOf(value));
+    }
+  }}, "Add trigger");
+  return [name, text, el("div", {}, add)];
+}
+
+function responseRow(t, value, index) {
+  const key = "response:" + t.name + ":" + index;
+  if (responseEdit && responseEdit.name === t.name && responseEdit.old === value) {
+    const field = responseField("Change the response", responseEdit.text);
+    field.dataset.key = key + ":field";
+    field.addEventListener("input", () => { responseEdit.text = field.value; });
+    const close = () => { responseEdit = null; renderPanel(); focusKey(key); };
+    const save = el("md-filled-button", {onclick: async () => {
+      const text = field.value.trim();
+      if (text === value) { close(); return; }
+      const edit = responseEdit;
+      responseEdit = null;
+      if (!await changeTrigger("edit", {name: t.name, old: value, value: text}, "Saved.", save)) { responseEdit = edit; return; }
+      const now = triggers.find(x => x.name === t.name);
+      if (now) focusKey("response:" + t.name + ":" + now.values.indexOf(text));
+    }}, "Save");
+    return el("div", {class: "rowitem"}, field, el("div", {class: "toolbar"}, save, el("md-text-button", {onclick: close}, "Cancel")));
+  }
+  const row = el("div", {class: "rowitem"}, el("div", {class: "md-typescale-body-medium pre"}, value));
+  if ([...value].length > 2000) row.append(el("div", {class: "hint md-typescale-body-small"}, "This response is longer than 2000 characters, so Discord refuses it. Make it shorter."));
+  row.append(el("div", {class: "rowhead"},
+    el("md-text-button", {"data-key": key, ariaLabel: "Change the response: " + value.slice(0, 60), onclick: () => {
+      responseEdit = {name: t.name, old: value, text: value};
+      renderPanel();
+      focusKey(key + ":field");
+    }}, "Change"),
+    el("md-text-button", {ariaLabel: "Remove the response: " + value.slice(0, 60), onclick: () => {
+      const last = t.values.length === 1;
+      confirmDanger(last ? "Remove the last response of " + t.name + "?" : "Remove this response of " + t.name + "?",
+        "\"" + short(value) + "\" " + (last ? "This also deletes the trigger. " : "") + NO_TRASH, "Remove",
+        () => changeTrigger("remove", {name: t.name, old: value}, "Removed."));
+    }}, "Remove")));
+  return row;
+}
+
+function triggerBody(t) {
+  const body = [];
+  if (t.blocked) body.push(el("p", {class: "msg warn md-typescale-body-medium"}, t.blocked + " Add a trigger with another name, then delete this one."));
+  body.push(el("div", {class: "group"}, el("h3", {class: "md-typescale-label-large"}, plural(t.values.length, "response", "responses")),
+    t.values.length > 1 ? el("p", {class: "hint md-typescale-body-small"}, "The bot selects one at random each time.") : "",
+    el("div", {class: "rows"}, ...t.values.map((v, i) => responseRow(t, v, i)))));
+  const text = responseField("New response", responseDraft[t.name] || "");
+  text.dataset.key = "new-response:" + t.name;
+  text.addEventListener("input", () => { responseDraft[t.name] = text.value; });
+  const add = el("md-filled-tonal-button", {"data-key": "add-response:" + t.name, onclick: async () => {
+    const draft = text.value;
+    delete responseDraft[t.name];
+    if (!await changeTrigger("add", {name: t.name, value: draft}, "Added.", add)) responseDraft[t.name] = draft;
+  }}, "Add response");
+  body.push(el("div", {class: "group"}, el("h3", {class: "md-typescale-label-large"}, "Add a response"), text, el("div", {}, add)));
+  body.push(el("div", {class: "panel-actions"}, el("md-outlined-button", {onclick: () => {
+    confirmDanger("Delete the trigger " + t.name + "?", "This removes " + plural(t.values.length, "response", "responses") + ". " + NO_TRASH, "Delete",
+      () => changeTrigger("delete", {name: t.name}, "Deleted."));
+  }}, "Delete this trigger")));
+  return body;
+}
+
+async function exportTriggers() {
+  // A file link shows a bare error when the login ended, so check it first.
+  if (await act(() => api("GET", "/api/me"), "")) location.href = "/api/triggers/export";
+}
+
+async function importTriggers() {
+  const f = await pickFile(".json,application/json");
+  if (!f) return;
+  const plan = await act(() => api("POST", "/api/triggers/import", form(f)), "", $("trigger-import"));
+  if (!plan) return;
+  const text = ["This adds " + plural(plan.responses, "new response", "new responses") + " to " + plural(plan.names, "trigger", "triggers") + ". It removes and replaces nothing."];
+  if (plan.duplicates) text.push(plural(plan.duplicates, "response is", "responses are") + " already there.");
+  if (plan.malformed) text.push(plural(plan.malformed, "entry is", "entries are") + " not correct, so the bot ignores " + (plan.malformed === 1 ? "it." : "them."));
+  if (plan.blocked) text.push(plural(plan.blocked, "trigger has a name that never fires.", "triggers have names that never fire.") + " The list marks such names.");
+  confirmAction("Import " + f.name + "?", text.join(" "), "Import", async () => {
+    const data = await act(() => api("POST", "/api/triggers/import", form(f, {confirm: "true"})), "Imported " + plural(plan.responses, "response.", "responses."));
+    if (data) setTriggers(data);
+    return data;
+  });
+}
+
+async function loadAutoreacts() {
+  const data = await api("GET", "/api/autoreacts").catch(e => { toast(e.message, true); return null; });
+  if (data) setAutoreacts(data);
+}
+
+function setAutoreacts(data) {
+  autoreacts = {list: data.autoreacts, emotes: data.emotes};
+  if (here.view === "autoreacts") keepFocus(() => { renderAutoreacts(); if (here.item !== "+" || $("panel").hidden) renderPanel(); });
+}
+
+async function changeAutoreact(what, body, done, button) {
+  const data = await act(() => api("POST", "/api/autoreacts/" + what, body), done, button);
+  if (data) setAutoreacts(data);
+  return data;
+}
+
+const CUSTOM_EMOTE = /^<(a?):(\w+):(\d+)>$/;
+function emoteNode(emote) {
+  const m = CUSTOM_EMOTE.exec(emote);
+  return m ? el("img", {class: "emote", src: "https://cdn.discordapp.com/emojis/" + m[3] + (m[1] ? ".gif" : ".png") + "?size=48", alt: ":" + m[2] + ":", loading: "lazy"})
+    : el("span", {class: "emote"}, emote);
+}
+
+function renderAutoreacts() {
+  const host = $("autoreact-list");
+  const hint = text => el("p", {class: "hint md-typescale-body-medium"}, text);
+  if (!autoreacts) { host.replaceChildren(hint("Loading the autoreacts…")); return; }
+  if (!autoreacts.list.length) { host.replaceChildren(hint("There are no autoreacts yet.")); return; }
+  // The saved phrases have no spaces and no capital letters.
+  const q = $("autoreact-filter").value.toLowerCase().replace(/\s+/g, "");
+  const list = autoreacts.list.filter(a => a.phrase.includes(q));
+  host.replaceChildren(...(list.length ? list.map(a => {
+    const props = {class: "rowitem", href: "#/triggers/autoreacts/" + enc(itemOf(a.phrase)), "data-key": "open:autoreacts:" + itemOf(a.phrase)};
+    if (here.item === itemOf(a.phrase)) props["aria-current"] = "true";
+    return el("a", props, el("div", {class: "rowhead"}, emoteNode(a.emote), el("span", {class: "grow md-typescale-body-large"}, a.phrase)));
+  }) : [hint("No autoreact matches this search.")]));
+}
+
+// autoreactBody is the add form (a is null) or the details of one autoreact.
+function autoreactBody(a) {
+  const phrase = a ? null : el("md-outlined-text-field", {label: "Word or phrase", class: "wide", maxLength: 200, supportingText: "The bot saves it with no spaces and no capital letters."});
+  const emote = el("md-outlined-text-field", {label: "Emote", class: "wide", value: a ? a.emote : "", supportingText: "Paste a standard emoji, or select an emote of the server.", oninput: () => mark()});
+  const buttons = autoreacts.emotes.map(e => {
+    const name = CUSTOM_EMOTE.exec(e)[2];
+    return el("button", {type: "button", title: ":" + name + ":", "aria-label": name, onclick: () => { emote.value = e; mark(); }}, emoteNode(e));
+  });
+  const mark = () => buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(autoreacts.emotes[i] === emote.value)));
+  mark();
+  const save = el("md-filled-button", {onclick: async () => {
+    if (!emote.value.trim()) { toast("Select an emote.", true); return; }
+    if (a) { await changeAutoreact("edit", {phrase: a.phrase, emote: emote.value}, "Saved.", save); return; }
+    if (!phrase.value.trim()) { toast("Type the word or phrase.", true); return; }
+    if (await changeAutoreact("add", {phrase: phrase.value, emote: emote.value}, "Added.", save)) { keepMessage = true; go("autoreacts"); }
+  }}, a ? "Save" : "Add autoreact");
+  const body = [];
+  if (phrase) body.push(phrase);
+  else body.push(el("div", {class: "rowhead"}, emoteNode(a.emote), el("span", {class: "md-typescale-body-medium"}, "The bot adds this reaction now.")));
+  body.push(emote);
+  if (buttons.length) body.push(el("div", {class: "group"}, el("h3", {class: "md-typescale-label-large"}, "Emotes of the server"), el("div", {class: "emotes"}, ...buttons)));
+  const actions = el("div", {class: "panel-actions"}, save);
+  if (a) actions.append(el("md-outlined-button", {onclick: () => {
+    confirmDanger("Remove the autoreact for " + a.phrase + "?", "The bot does not react to this phrase again. Old reactions stay.", "Remove",
+      () => changeAutoreact("remove", {phrase: a.phrase}, "Removed."));
+  }}, "Remove"));
+  body.push(actions);
+  return body;
+}
+
 // ---- Settings. ----
 
 let settings = null, guildLists = null;
@@ -1292,6 +1534,10 @@ $("sessions-end").addEventListener("click", () => confirmDanger("End all logins?
     if (ok) showLogin("All logins ended. Log in again.");
     return ok;
   }));
+$("trigger-filter").addEventListener("input", renderTriggers);
+$("trigger-export").addEventListener("click", exportTriggers);
+$("trigger-import").addEventListener("click", importTriggers);
+$("autoreact-filter").addEventListener("input", renderAutoreacts);
 $("ticket-find").addEventListener("click", loadTickets);
 for (const id of ["ticket-user", "ticket-q"]) $(id).addEventListener("keydown", e => { if (e.key === "Enter") loadTickets(); });
 $("char-filter").addEventListener("input", renderCharacters);

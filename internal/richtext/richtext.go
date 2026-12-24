@@ -220,6 +220,13 @@ func (e *emojiSet) match(rs []rune) (int, string) {
 	return 0, ""
 }
 
+// IsEmoji reports whether text is exactly one standard emoji.
+func IsEmoji(text string) bool {
+	rs := []rune(text)
+	n, _ := emojis.match(rs)
+	return n > 0 && n == len(rs)
+}
+
 // lookup finds the file for a sequence. Twemoji keeps U+FE0F in some file
 // names and not in others, so it tries both.
 func (e *emojiSet) lookup(seq []rune) (string, bool) {
